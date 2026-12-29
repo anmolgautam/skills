@@ -849,7 +849,7 @@ def cmd_packet(a):
 
 def mw_command():
     home = os.environ.get("MW_HOME")
-    return ("MW_HOME=%s " % shlex.quote(home) if home else "") + shlex.quote(str(REPO / "bin" / "mw"))
+    return ("MW_HOME=%s " % shlex.quote(str(Path(home).resolve())) if home else "") + shlex.quote(str(REPO / "bin" / "mw"))
 
 
 def cmd_review(a):

@@ -107,6 +107,11 @@ class WholePlugin(unittest.TestCase):
         for name in EXPECTED:
             self.assertIn(f"`{name}`", text)
 
+    def test_every_licence_file_is_named_in_the_credits(self):
+        text = (ROOT / "CREDITS.md").read_text(encoding="utf-8")
+        for path in (ROOT / "licenses").iterdir():
+            self.assertIn(path.name, text)
+
     def test_manifests_parse(self):
         self.assertEqual(json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["name"], "marketing-wing")
 

@@ -1,10 +1,11 @@
 # Credits
 
-These skills are adapted, with changes, from three open packs. Each `SKILL.md` says what changed. Licence texts are in `licenses/`, and the exact source commits are in `licenses/SOURCES.txt`.
+These skills are adapted, with changes, from three open packs, one of which includes material from a fourth. Each `SKILL.md` says what changed. Licence texts are in `licenses/`, and the exact source commits are in `licenses/SOURCES.txt`.
 
-- **CH:** [coreyhaines31/marketingskills](https://github.com/coreyhaines31/marketingskills), MIT
-- **HL:** [Product Marketing Toolkit by Hyde & Larkin](https://github.com/Hyde-and-Larkin/product-marketing-toolkit), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
-- **JT:** [jonathimer/devmarketing-skills](https://github.com/jonathimer/devmarketing-skills), MIT
+- **CH:** [coreyhaines31/marketingskills](https://github.com/coreyhaines31/marketingskills), MIT ([notice](licenses/coreyhaines31-marketingskills-MIT.txt))
+- **HL:** [Product Marketing Toolkit by Hyde & Larkin](https://github.com/Hyde-and-Larkin/product-marketing-toolkit), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) ([notice](licenses/hyde-and-larkin-toolkit-CC-BY-4.0.md))
+- **JT:** [jonathimer/devmarketing-skills](https://github.com/jonathimer/devmarketing-skills), MIT ([notice](licenses/jonathimer-devmarketing-skills-MIT.txt))
+- **Profound:** [skills-marketing-library](https://github.com/retieedra-profound/skills-marketing-library), MIT ([notice](licenses/profound-skills-marketing-library-MIT.txt)). Reached us through CH's `copywriting`
 
 | Skill | Adapted from |
 |---|---|

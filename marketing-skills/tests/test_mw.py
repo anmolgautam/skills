@@ -1459,8 +1459,21 @@ class Status(Case):
         self.assertTrue((self.home / "a user/marketing-wing/products/foo/brief.md").is_file())
 
     def test_printed_commands_survive_spaces_and_quotes_in_paths(self):
-        with mock.patch.dict(os.environ, {"MW_HOME": "/tmp/it's here"}), mock.patch.object(mw, "REPO", Path("/a b/pack")):
-            self.assertEqual(shlex.split(mw.mw_command()), ["MW_HOME=/tmp/it's here", "/a b/pack/bin/mw"])
+        with mock.patch.dict(os.environ, {"MW_HOME": f"{self.home}/it's here"}), mock.patch.object(mw, "REPO", Path("/a b/pack")):
+            self.assertEqual(shlex.split(mw.mw_command()), [f"MW_HOME={self.home}/it's here", "/a b/pack/bin/mw"])
+
+    def test_a_printed_command_means_the_same_product_from_any_folder(self):
+        def run(where, *words, **env):
+            return subprocess.run(words, cwd=where, env={**os.environ, **env}, capture_output=True, text=True, timeout=30)
+        for name in ("a", "b"):
+            (self.home / name).mkdir()
+            self.assertEqual(run(self.home / name, sys.executable, str(MW), "init", "foo", "--name", "Foo", MW_HOME="data").returncode, 0)
+        printed = run(self.home / "a", sys.executable, str(MW), "status", "foo", MW_HOME="data").stdout
+        setting, script, *rest = shlex.split(self.next_of(printed).replace("<title>", "First bet"))
+        done = run(self.home / "b", sys.executable, script, *rest, MW_HOME=setting.partition("=")[2])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        made = {name: len(list((self.home / name / "data/products/foo/cycles").iterdir())) for name in ("a", "b")}
+        self.assertEqual(made, {"a": 1, "b": 0})
 
     def follow(self, command, **fill):
         """Run a command mw printed, after filling in only the parts it marks as blanks."""

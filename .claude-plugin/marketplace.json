@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "marketing-wing",
-      "description": "18 marketing skills and a small script that keeps them honest: proof for every claim, a target locked in advance, an independent review, and the owner's approval.",
+      "description": "18 marketing skills, and a small script that records each step: proof for each claim, a target locked in advance, a review by someone else, and the owner's approval.",
       "source": "./marketing-skills"
     }
   ]
