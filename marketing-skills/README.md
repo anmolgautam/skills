@@ -22,7 +22,7 @@ It is made for one person or a small team with a product and few or no users yet
 /plugin install marketing-wing@anmolgautam-skills
 ```
 
-Start a new session. It worked if typing `/marketing-wing:` lists the skills. You need Python 3.9 or later; the script uses only its standard library. Tested on macOS. It should work on Linux, but we have not run it there yet. Windows is not supported.
+Start a new session. It worked if typing `/marketing-wing:` lists the skills. You need Python 3.9 or later; the script uses only its standard library. The tests run on macOS and Ubuntu. Windows is not supported.
 
 **Other agents:** clone this repository, keep the `marketing-skills` folder whole, and ask your agent to read `marketing-skills/skills/marketing-loop/SKILL.md`. Only the Claude Code install has been tried.
 
