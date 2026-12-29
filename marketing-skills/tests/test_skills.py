@@ -109,6 +109,9 @@ class WholePlugin(unittest.TestCase):
 
     def test_manifests_parse(self):
         self.assertEqual(json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["name"], "marketing-wing")
+
+    @unittest.skipUnless((ROOT.parent / ".claude-plugin/marketplace.json").exists(), "an installed copy has no marketplace file")
+    def test_marketplace_points_here(self):
         listed = json.loads((ROOT.parent / ".claude-plugin/marketplace.json").read_text())["plugins"][0]
         self.assertEqual((listed["name"], listed["source"]), ("marketing-wing", "./marketing-skills"))
 
