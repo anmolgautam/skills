@@ -1,0 +1,12 @@
+{
+  "name": "anmolgautam-skills",
+  "owner": { "name": "Anmol Gautam" },
+  "description": "Skills for coding agents.",
+  "plugins": [
+    {
+      "name": "marketing-wing",
+      "description": "18 marketing skills and a small script that keeps them honest: proof for every claim, a target locked in advance, an independent review, and the owner's approval.",
+      "source": "./marketing-skills"
+    }
+  ]
+}

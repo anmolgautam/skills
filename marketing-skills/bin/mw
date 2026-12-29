@@ -1,0 +1,1345 @@
+#!/usr/bin/env python3
+"""mw runs the marketing loop: bet, make, review, approve, ship, measure, learn.
+
+It exists because an agent under pressure will want to skip the review, approve
+its own work, or move the target after seeing the result. So the numbers are
+locked before the work, the owner approves one exact revision in their own
+terminal, and the verdict is computed, never typed.
+"""
+import argparse
+import contextlib
+import datetime
+import difflib
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+MAX_OPEN = 3    # locked, not learned and not abandoned
+MAX_DRAFTS = 3  # not locked yet
+CODE = 8        # characters of the revision hash the owner types
+FORMAT = 1      # of the record, kept in its first event. Once a real cycle exists, a new format must still read the older ones
+MAX_TEXT = 1000
+LOCK_WAIT = 10.0  # seconds
+BET_NUMBERS = ("baseline", "target", "floor", "min_sample")
+BET_FIELDS = ("hypothesis", "audience", "channel", "metric", "metric_type", "success_event", "eligible", "window",
+              "source", "higher_is_better") + BET_NUMBERS + ("sample_why", "measure_on", "made_by")
+PROOF_FIELDS = ("id", "claim", "evidence", "source", "checked on", "status")
+ENDED = ("closed", "abandoned")
+LEARNING = re.compile(r"^- \d{4}-\d{2}-\d{2} \| cycle (\d{3,}) \|", re.M)
+
+LIMITS = """\
+approve is for the owner only, in their own terminal. An agent must never run
+it by any route, including a terminal tool, a pseudo-terminal or a script.
+
+what this does not do:
+  mw cannot stop someone who edits files by hand, and cannot tell who is typing
+  at a terminal. It does not know whether a --reviewer was independent, whether a
+  reviewer missed a claim, whether the owner read what approve showed, whether a
+  result is true, or what a live page says.
+  `mw check` proves only that the local record agrees with itself: it finds a
+  hand-edited state.json or events.jsonl, a changed bet, asset, review, frozen
+  copy or learning line, a verdict that does not follow from the numbers, and a
+  missing cycle. It cannot find a careful forgery that rebuilds every record to
+  match, a log cut short together with its state.json, or deletion of the newest
+  cycle before it has a learning. Git history is the backstop: keep products/ in
+  its own private local repository and commit after each step.
+
+exit codes: 0 done, 1 refused. Refusals print `error: <code>: <message>`."""
+
+
+class Refused(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def now():
+    return datetime.datetime.now().astimezone().replace(microsecond=0)
+
+
+# ---- paths and files ------------------------------------------------------
+
+def products():
+    """In the user's home, never in this folder: an update of the pack may replace it."""
+    return Path(os.environ.get("MW_HOME") or Path.home() / "marketing-wing").resolve() / "products"
+
+
+def inside(path):
+    """Refuse any symlink between products/ and path, so nothing leaves products/."""
+    root = products()
+    here = root
+    for part in path.relative_to(root).parts:
+        here = here / part
+        if here.is_symlink():
+            raise Refused("symlink", "%s is a symlink; use a real file or folder" % here)
+    return path
+
+
+def read(path):
+    try:
+        return inside(path).read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        raise Refused("missing_file", "%s does not exist" % path) from None
+
+
+def read_text(path):
+    try:
+        return read(path).decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("not_text", "%s is not UTF-8 text" % path) from None
+
+
+def write_text(path, text):
+    """Write to a temporary file beside the target, then rename over it."""
+    handle, temp = tempfile.mkstemp(dir=str(inside(path).parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, str(path))
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+        raise
+
+
+@contextlib.contextmanager
+def staging():
+    """A folder to build in, so a new product or cycle appears whole or not at all.
+    One left by a killed run is hidden from every command, and cleared here."""
+    folder = inside(products() / ".staging.tmp")
+    if folder.exists():
+        shutil.rmtree(str(folder))
+    folder.mkdir()
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(str(folder), ignore_errors=True)
+
+
+@contextlib.contextmanager
+def exclusive():
+    """One mw at a time. The name ends in .tmp so git ignores it."""
+    products().mkdir(parents=True, exist_ok=True)
+    handle = os.open(str(products() / ".mw-lock.tmp"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Refused("busy", "another mw is running; try again") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(handle)
+
+
+def is_terminal():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def ask(prompt):
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # an extra Enter while paging must not answer this
+    print("\n".join(wrapped(prompt.split("\n"))), end="", flush=True)  # input(prompt) would write it to stderr
+    try:
+        return input()
+    except (EOFError, KeyboardInterrupt, UnicodeDecodeError):
+        print()
+        raise Refused("cancelled", "nothing was approved") from None
+
+
+def terminal_size():
+    """(columns, rows) of the real terminal. Never from COLUMNS or LINES, which anyone can set."""
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, ValueError):
+        size = (0, 0)
+    return size[0] or 80, size[1] or 24
+
+
+class FileLine(str):
+    """A line that came from a file, so the screen marks it."""
+
+
+def wrapped(lines):
+    """The rows these lines take on the real terminal, which must never wrap them itself: that would
+    miscount a page and put file text at the left edge. A row of file text starts with "| ", or ": "
+    where it continues a line. mw's own rows start with a word, or two spaces where they continue."""
+    limit, rows = terminal_size()[0] - 1, []
+    for line in lines:
+        mark, more = ("| ", ": ") if isinstance(line, FileLine) else ("", "  ")
+        piece = ""
+        for c in line:
+            while piece and cells_used(mark + piece + c) > limit:
+                cut = piece.rfind(" ") + 1 or len(piece)
+                rows.append(mark + piece[:cut])
+                mark, piece = more, piece[cut:]
+            piece += c
+        rows.append(mark + piece)
+    return rows
+
+
+def cells_used(row):
+    return sum(2 if unicodedata.east_asian_width(c) in "WFA" else 1 for c in row)
+
+
+def page(lines, question):
+    """Print everything, one screen at a time, with room left for the prompt or question below it."""
+    more = "-- Enter for more, Ctrl-C to cancel -- "
+    columns, height = terminal_size()
+    room = height - max(len(wrapped(prompt.split("\n"))) for prompt in (more, question))
+    if columns < 12 or room < 3:
+        raise Refused("terminal_too_small", "%d columns by %d rows is too small to read this in, so nothing was "
+                                            "approved; make the window larger" % (columns, height))
+    rows = wrapped(lines)
+    for start in range(0, len(rows), room):
+        if start:
+            ask(more)
+        print("\n".join(rows[start:start + room]))
+
+
+def printable(source):
+    """Nothing from a file may move the cursor or recolour what the reader sees."""
+    return "".join(c if c.isprintable() or c == "\n" else "?" for c in source)
+
+
+def quoted(source):
+    """Lines for text mw did not write."""
+    return [FileLine(printable(line)) for line in source.expandtabs(4).splitlines() or [""]]
+
+
+def template(filename, **values):
+    text = (REPO / "templates" / filename).read_text(encoding="utf-8")
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], text)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def hash_assets(folder):
+    """{relative path: sha256} for every file under assets/. Symlinks are refused."""
+    found = {}
+
+    def walk(path):
+        for entry in sorted(os.scandir(str(path)), key=lambda e: e.name):
+            here = path / entry.name
+            mode = os.lstat(str(here)).st_mode
+            if stat.S_ISDIR(mode):
+                walk(here)
+            elif stat.S_ISREG(mode):
+                if entry.name != ".DS_Store":  # Finder writes these by itself
+                    found[here.relative_to(folder).as_posix()] = sha(here.read_bytes())
+            else:
+                raise Refused("symlink", "%s is not a regular file; copy the real file in" % here)
+
+    if inside(folder).is_dir():
+        walk(folder)
+    return found
+
+
+def write_folder(target, files):
+    """Make a folder of {relative path: bytes} appear whole or not at all."""
+    temp = Path(tempfile.mkdtemp(dir=str(inside(target.parent)), prefix=target.name + ".", suffix=".tmp"))
+    try:
+        for name, data in files.items():
+            (temp / name).parent.mkdir(parents=True, exist_ok=True)
+            (temp / name).write_bytes(data)
+        os.rename(str(temp), str(target))
+    except BaseException:
+        shutil.rmtree(str(temp), ignore_errors=True)
+        raise
+
+
+def as_text(data):
+    """The text of a file, or None for an image or other binary."""
+    try:
+        return None if b"\0" in data else data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+# ---- values ----------------------------------------------------------------
+
+def is_placeholder(value):
+    value = value.strip()
+    return bool(re.fullmatch(r"[\W_]*", value) or re.match(r"(tbd|tbc|todo)\b", value, re.I)
+                or re.search(r"<[A-Za-z.][^<>]*>", value))
+
+
+def text(value, what):
+    if len(value) > MAX_TEXT:
+        raise Refused("bad_text", "%s is longer than %d characters" % (what, MAX_TEXT))
+    if is_placeholder(value):
+        raise Refused("bad_text", "%s is empty or a placeholder" % what)
+    if not value.isprintable():  # line breaks, and escape codes that could redraw the approval screen
+        raise Refused("bad_text", "%s must be one line of plain text" % what)
+    return value
+
+
+def number(value, what, code="not_a_number"):
+    """Plain decimals only, kept as text and compared exactly. No nan, inf, 1e3, -1, 12% or 1,200."""
+    if not re.fullmatch(r"[0-9]{1,15}(\.[0-9]{1,10})?", value):
+        raise Refused(code, "%s must be a plain number such as 12 or 0.5, not %r" % (what, value))
+    return Decimal(value)
+
+
+def whole(value, what):
+    if not re.fullmatch(r"[0-9]{1,15}", value):
+        raise Refused("not_a_number", "%s must be a whole number, not %r" % (what, value))
+    return int(value)
+
+
+def iso_date(value, what):
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return datetime.date.fromisoformat(value)
+    except ValueError:
+        pass
+    raise Refused("bad_date", "%s must be a real date like 2027-01-31, not %r" % (what, value))
+
+
+def past_or_today(value, what, today):
+    day = iso_date(value, what)
+    if day > today:
+        raise Refused("future_date", "%s %s has not happened yet" % (what, day))
+    return day
+
+
+def parse_bet(source):
+    lines = source.splitlines()
+    fences = [i for i, line in enumerate(lines) if line.strip() == "---"][:2]
+    if len(fences) < 2:
+        raise Refused("bet_unreadable", "bet.md needs its `key: value` lines between two --- lines")
+    fields = {}
+    for i in range(fences[0] + 1, fences[1]):
+        line = lines[i].strip()
+        if not line or line.startswith("#"):
+            continue
+        key, colon, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if not colon or not re.fullmatch(r"[A-Za-z_]+", key):
+            raise Refused("bet_unreadable", "bet.md line %d is not `key: value` (one line per field)" % (i + 1))
+        if key in fields:
+            raise Refused("bet_duplicate_field", "bet.md has %s twice" % key)
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1].strip()
+        fields[key] = value
+    return {k: fields.get(k, "") for k in BET_FIELDS}
+
+
+def check_bet(bet, today):
+    missing = [k for k in BET_FIELDS if is_placeholder(bet[k])]
+    if missing:
+        raise Refused("bet_incomplete", "bet.md still needs: %s" % ", ".join(missing))
+    for k in BET_FIELDS:
+        text(bet[k], k)
+    if bet["metric_type"] not in ("count", "rate"):
+        raise Refused("bet_bad_metric_type", "metric_type must be count or rate, not %r" % bet["metric_type"])
+    if bet["higher_is_better"].lower() != "yes":
+        raise Refused("bet_lower_is_better", "higher_is_better must be yes; restate the metric so that more is better")
+    values = {k: number(bet[k], k, "bet_not_a_number") for k in BET_NUMBERS}
+    if bet["metric_type"] == "rate" and any(values[k] > 1 for k in ("baseline", "target", "floor")):
+        raise Refused("bet_bad_rate", "a rate is a fraction from 0 to 1, so write 30% as 0.3")
+    if values["floor"] > values["target"]:
+        raise Refused("bet_floor_above_target", "floor %s is above target %s" % (bet["floor"], bet["target"]))
+    if values["min_sample"] < 1 or "." in bet["min_sample"]:
+        raise Refused("bet_bad_sample", "min_sample must be a whole number of at least 1")
+    if iso_date(bet["measure_on"], "measure_on") < today:
+        raise Refused("measure_date_past", "measure_on %s has passed, so the result may already be known"
+                      % bet["measure_on"])
+
+
+MEASURES = {"count": ("value", "sample"), "rate": ("count", "eligible")}
+
+
+def judge(bet, measure):
+    """The verdict, from the locked numbers and the raw measurement."""
+    wanted = MEASURES[bet["metric_type"]]
+    if set(measure) != set(wanted):
+        raise Refused("wrong_measure", "this bet measures a %s, so give --%s and --%s only"
+                      % ((bet["metric_type"],) + wanted))
+    if bet["metric_type"] == "rate":
+        count, sample = whole(measure["count"], "--count"), whole(measure["eligible"], "--eligible")
+        if count > sample:
+            raise Refused("not_a_number", "--count %d is more than --eligible %d" % (count, sample))
+        value = Fraction(count, sample or 1)
+    else:
+        value, sample = Fraction(number(measure["value"], "--value")), whole(measure["sample"], "--sample")
+    if sample < int(bet["min_sample"]):
+        return "inconclusive"
+    if value >= Fraction(bet["target"]):
+        return "scale"
+    return "stop" if value < Fraction(bet["floor"]) else "hold"
+
+
+# ---- proof and review files --------------------------------------------------
+
+def cells(line):
+    """The cells of one markdown table row, or [] when the line is not one."""
+    line = line.strip()
+    if not line.startswith("|"):
+        return []
+    parts = re.split(r"(?<!\\)\|", line[1:])
+    return [c.strip() for c in (parts[:-1] if not parts[-1].strip() else parts)]
+
+
+def proof_rows(product):
+    """{proof id: [cells]} from proof.md."""
+    rows = {}
+    for line in read_text(product / "proof.md").splitlines():
+        row = cells(line)
+        if not row or not re.fullmatch(r"P[0-9]+", row[0]):
+            continue
+        if len(row) != len(PROOF_FIELDS):
+            raise Refused("proof_unreadable", "proof row %s needs exactly: %s" % (row[0], " | ".join(PROOF_FIELDS)))
+        if row[0] in rows:
+            raise Refused("proof_duplicate_id", "proof.md has two rows called %s" % row[0])
+        rows[row[0]] = row
+    return rows
+
+
+def shippable(rows, proof_id):
+    row = rows.get(proof_id)
+    if row is None:
+        raise Refused("proof_missing", "the review cites %s, which is not in proof.md" % proof_id)
+    if row[5] != "ship":
+        raise Refused("proof_not_ship", "%s (%s) is %r, not ship" % (proof_id, row[1], row[5]))
+    empty = [name for name, cell in zip(PROOF_FIELDS, row) if is_placeholder(cell) or cell.lower() in ("none", "n/a")]
+    if empty:
+        raise Refused("proof_incomplete", "%s is marked ship but has no %s" % (proof_id, ", ".join(empty)))
+    return row
+
+
+def cited_proof(review):
+    """Proof ids a passing review cites. Every claim in its claims table must cite one."""
+    ids = set(re.findall(r"P[0-9]+", " ".join(re.findall(r"\[(P[0-9]+(?:\s*,\s*P[0-9]+)*)\]", review))))
+    claims, column = 0, None
+    for line in review.splitlines():
+        row = cells(line)
+        if not row:
+            column = None
+        elif column is None:
+            names = [c.lower() for c in row]
+            column = names.index("proof") if "claim" in names and "proof" in names else -1
+        elif column >= 0 and not re.fullmatch(r"[-: ]*", "".join(row)):
+            found = re.findall(r"\bP[0-9]+\b", row[column]) if len(row) > column else []
+            if not found:
+                raise Refused("claim_without_proof", "no proof id for the claim %s" % row[0])
+            ids.update(found)
+            claims += 1
+    if not claims and "No factual claims." not in (line.strip() for line in review.splitlines()):
+        raise Refused("no_claims_table", "a pass needs a `| claim | where | proof |` table in review.md, "
+                                         "or the exact line: No factual claims.")
+    return sorted(ids, key=lambda i: int(i[1:]))
+
+
+def bare(name):
+    return re.sub(r"[\W_]+", "", name).lower()
+
+
+# ---- the rules -------------------------------------------------------------
+# events.jsonl is the record: one event a line, each carrying the hash of the one
+# before. state.json is a readable summary and is never trusted: status is rebuilt
+# by replaying the events through apply(), the same code that allows a new step.
+
+STEPS = {  # event: (states it may follow, refusal code, refusal message)
+    "lock": (("draft",), "already_locked", "the bet is locked; to change it, abandon this cycle and start another"),
+    "review": (("making", "passed", "approved"), "not_locked", "lock the bet before making and reviewing assets"),
+    "approve": (("passed",), "not_reviewed", "these assets have no passing review"),
+    "ship": (("approved", "shipped"), "not_approved", "the owner has not approved these assets"),
+    "observe": (("shipped",), "not_shipped", "nothing has shipped, so there is nothing to observe"),
+    "result": (("shipped",), "not_shipped", "nothing has shipped, so there is nothing to measure"),
+    "learn": (("measured",), "no_result", "record the result before the learning"),
+    "abandon": (("draft", "making", "passed", "approved", "shipped"), "already_measured",
+                "the result is in; record what it taught with `mw learn`"),
+}
+AFTER = {"shipped": ("review", "approve"), "measured": ("review", "approve", "ship", "observe", "result")}
+
+
+def day_of(event):
+    return datetime.datetime.fromisoformat(event["at"]).date()
+
+
+def revision(state):
+    """One hash over everything the owner approves: bet, assets, review and cited proof."""
+    review = state["review"]
+    parts = [state["bet_sha256"], review["assets"], review["review_sha256"], review["proof"]]
+    return sha(json.dumps(parts, sort_keys=True).encode("utf-8"))
+
+
+def apply(state, event):
+    """Move state forward by one event, or refuse. Uses only what the events say."""
+    kind, status, today = event["type"], state["status"], day_of(event)
+    allowed, code, message = STEPS[kind]
+    if status in ENDED:
+        raise Refused("cycle_closed", "this cycle is %s" % status)
+    if status not in allowed:
+        if kind in AFTER.get(status, ()):
+            code, message = "already_" + status, "this cycle is already %s" % status
+        elif kind == "approve" and status == "approved":
+            code, message = "already_approved", "these assets are already approved"
+        raise Refused(code, message)
+    bet = state.get("bet")
+    if kind == "lock":
+        check_bet(event["bet"], today)
+        state.update(status="making", bet=event["bet"], bet_sha256=event["bet_sha256"])
+    elif kind == "review":
+        text(event["reviewer"], "--reviewer")
+        if bare(event["reviewer"]) == bare(bet["made_by"]):
+            raise Refused("reviewer_is_writer", "%s made these assets, so someone else must review them" % bet["made_by"])
+        if re.search(r"\bsub[- ]?agent\b", event["reviewer"], re.I):
+            raise Refused("reviewer_is_subagent", "a subagent of the writer is not independent; use a separate session")
+        if event["verdict"] == "pass" and not event["assets"]:
+            raise Refused("no_assets", "assets/ is empty, so there is nothing to pass")
+        state.pop("approval", None)
+        state.update(status="passed" if event["verdict"] == "pass" else "making", review=event)
+    elif kind == "approve":
+        if event["revision"] != revision(state):
+            raise Refused("revision_wrong", "the recorded approval is for a different revision")
+        text(event["weakest"], "your answer")
+        state.update(status="approved", approval=event)
+    elif kind == "ship":
+        text(event["place"], "--url or --where")
+        on, before = past_or_today(event["on"], "ship date", today), state.get("ships", [])
+        if on < day_of(state["approval"]):
+            raise Refused("shipped_before_approval", "ship date %s is before the owner approved" % on)
+        if event["place"] in [e["place"] for e in before]:
+            raise Refused("already_shipped_there", "%s is already recorded" % event["place"])
+        state.update(status="shipped", ships=before + [event])
+    elif kind == "observe":
+        text(event["note"], "the note")
+        state["observations"] = state.get("observations", []) + [event]
+    elif kind == "result":
+        on = past_or_today(event["on"], "result date", today)
+        if on < iso_date(bet["measure_on"], "measure_on"):
+            raise Refused("too_early", "the bet says to measure on %s; until then save early looks with `mw observe`"
+                          % bet["measure_on"])
+        if on < min(iso_date(e["on"], "ship date") for e in state["ships"]):
+            raise Refused("measured_before_shipping", "result date %s is before the ship date" % on)
+        if event["verdict"] != judge(bet, event["measure"]):
+            raise Refused("verdict_wrong", "the recorded verdict does not follow from the locked numbers")
+        state.update(status="measured", result=event)
+    elif kind == "learn":
+        text(event["lesson"], "the lesson")
+        text(event["next"], "--next")
+        if event["obstacle"] is not None:
+            text(event["obstacle"], "--obstacle")
+        elif state["result"]["verdict"] == "inconclusive":
+            raise Refused("needs_obstacle", "the result is inconclusive, so give --obstacle: "
+                                            "what got in the way, or \"cause unknown\"")
+        state.update(status="closed", learning=event)
+    elif kind == "abandon":
+        text(event["why"], "--why")
+        state.update(status="abandoned", abandoned=event)
+
+
+def summary(state):
+    bet, measure = state["bet"], state["result"]["measure"]
+    if bet["metric_type"] == "rate":
+        count, sample = measure["count"], measure["eligible"]
+        rate = round(int(count) / int(sample), 4) if int(sample) else "rate unavailable"
+        value = "%s (%s of %s)" % (rate, count, sample)
+    else:
+        value, sample = measure["value"], measure["sample"]
+    return "%s: %s against target %s, floor %s (sample %s, needed %s)%s" % (
+        state["result"]["verdict"], value, bet["target"], bet["floor"], sample, bet["min_sample"],
+        "" if state["result"]["live_matches"] == "yes" else "; live text did not match the approved copy")
+
+
+def learning_line(state):
+    e = state["learning"]
+    return "- %s | cycle %03d | %s | %s | next: %s%s" % (
+        day_of(e), state["n"], summary(state), e["lesson"], e["next"],
+        " | obstacle: %s" % e["obstacle"] if e["obstacle"] is not None else "")
+
+
+def event_hash(event):
+    return sha(json.dumps({k: v for k, v in event.items() if k != "hash"}, sort_keys=True).encode("utf-8"))
+
+
+class Cycle:
+    """One cycle folder and its verified state."""
+
+    def __init__(self, folder, events):
+        self.folder, self.events = folder, events
+        self.product, first = folder.parent.parent, events[0]
+        self.slug, self.n, self.title = first["slug"], first["n"], first["title"]
+        if (first["type"], self.slug, folder_name(self.n, self.title)) != ("create", self.product.name, folder.name):
+            raise Refused("state_misplaced", "the record in %s belongs to another cycle" % folder)
+        self.state = {"status": "draft", "slug": self.slug, "n": self.n, "title": self.title}
+        for event in events[1:]:
+            apply(self.state, event)
+
+    @classmethod
+    def load(cls, folder):
+        broken = Refused("state_corrupt", "the record in %s cannot be read; restore it from git or a backup" % folder)
+        edited = Refused("state_edited", "events.jsonl and state.json in %s do not agree; something other than mw "
+                                         "changed them. Restore both from git or a backup" % folder)
+        try:
+            events = [json.loads(line) for line in read(folder / "events.jsonl").decode("utf-8").splitlines()]
+            saved = json.loads(read(folder / "state.json").decode("utf-8"))
+            if not events:
+                raise broken
+            made_in = events[0].get("format")
+            if events[0]["type"] == "create" and made_in != FORMAT:
+                raise Refused("format_unsupported", "%s has %s; this mw reads format %d" % (
+                    folder, "no format number, so it needs the older mw that made it" if made_in is None
+                    else "record format %r, so it needs a newer mw that reads that" % made_in, FORMAT))
+            previous = ""
+            for event in events:
+                if event["prev"] != previous or event["hash"] != event_hash(event):
+                    raise edited
+                previous = event["hash"]
+            cycle = cls(folder, events)
+        except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError, IndexError):
+            raise broken from None
+        if saved != cycle.document():
+            if not cycle.was_interrupted(saved):
+                raise edited
+            os.replace(str(cycle.pending), str(folder / "state.json"))
+        return cycle
+
+    @property
+    def pending(self):
+        return self.folder / "state.next.tmp"
+
+    def was_interrupted(self, saved):
+        """Did save() stop after the log and before the summary? A log one event ahead is not
+        enough, because a typed-in event looks the same: the summary must also be waiting."""
+        try:
+            waiting = json.loads(read_text(self.pending))
+        except (Refused, ValueError, RecursionError):
+            return False
+        return waiting == self.document() and saved == Cycle(self.folder, self.events[:-1]).document()
+
+    def document(self):
+        return dict(self.state, version=1, head=self.events[-1]["hash"])
+
+    @property
+    def status(self):
+        return self.state["status"]
+
+    @property
+    def label(self):
+        return "%s %03d" % (self.slug, self.n)
+
+    @property
+    def where(self):
+        return "%s %d" % (self.slug, self.n)
+
+    def add(self, kind, **data):
+        event = dict(data, type=kind, at=now().isoformat(), prev=self.events[-1]["hash"])
+        event["hash"] = event_hash(event)
+        apply(self.state, event)
+        self.events = self.events + [event]
+
+    def save(self):
+        """Write the next summary beside the old one, then the log, then swap the summary in.
+        If a write fails, put the log back. If mw is killed, load() finishes the swap."""
+        log = self.folder / "events.jsonl"
+        before = read_text(log) if log.exists() else None
+        write_text(self.pending, json.dumps(self.document(), indent=1, ensure_ascii=False) + "\n")
+        try:
+            write_text(log, "".join(json.dumps(e, sort_keys=True) + "\n" for e in self.events))
+            os.replace(str(self.pending), str(inside(self.folder / "state.json")))
+        except BaseException:
+            if self.pending.exists():  # otherwise the swap was done and the step stands
+                if before is not None:
+                    write_text(log, before)
+                self.pending.unlink()
+            raise
+
+    def revision(self):
+        return revision(self.state)
+
+    def require_bet(self):
+        if "bet" in self.state:
+            source = read(self.folder / "bet.md")
+            if sha(source) != self.state["bet_sha256"] or parse_bet(source.decode("utf-8")) != self.state["bet"]:
+                raise Refused("bet_changed", "bet.md changed after it was locked; restore it, or abandon the cycle")
+
+    def require_same_files(self, name, code, message):
+        reviewed, current = self.state["review"]["assets"], hash_assets(self.folder / name)
+        changed = sorted(k for k in set(reviewed) | set(current) if reviewed.get(k) != current.get(k))
+        if changed:
+            raise Refused(code, "%s: %s" % (message, ", ".join(changed[:5])))
+
+    def require_assets(self):
+        self.require_same_files("assets", "assets_changed", "changed since the pass, so it is void; review again")
+
+    def reviewed_files(self):
+        """{name: bytes} of the assets, each checked against the hash that passed review."""
+        files = {}
+        for name, digest in self.state["review"]["assets"].items():
+            files[name] = read(self.folder / "assets" / name)
+            if sha(files[name]) != digest:
+                raise Refused("assets_changed", "%s changed while it was being read" % name)
+        return files
+
+    def seen(self, review):
+        """Where the text of one reviewed revision is kept once the owner has been shown it. The
+        review event in the log has the hash of every file, so the copy can be verified."""
+        return self.folder / "seen" / review["hash"][:12]
+
+    def require_seen(self):
+        for event, after in zip(self.events, self.events[1:] + [{"type": None}]):
+            if event["type"] == "review" and (after["type"] == "approve" or inside(self.seen(event)).exists()):
+                if hash_assets(self.seen(event)) != event["assets"]:
+                    raise Refused("seen_changed", "%s is not the text the owner was shown" % self.seen(event))
+
+    def require_frozen(self):
+        self.require_same_files("shipped", "shipped_changed", "shipped/ is not the approved copy")
+
+    def require_review(self):
+        if sha(read(self.folder / "review.md")) != self.state["review"]["review_sha256"]:
+            raise Refused("review_changed", "review.md changed since the pass, so it is void; review again")
+
+    def require_proof(self):
+        rows = proof_rows(self.product)
+        for proof_id, reviewed in self.state["review"]["proof"].items():
+            if shippable(rows, proof_id) != reviewed:
+                raise Refused("proof_changed", "%s changed in proof.md since the pass, so it is void; review again" % proof_id)
+
+    def require_current(self):
+        """Everything the reviewer passed is still exactly as it was."""
+        self.require_bet()
+        self.require_assets()
+        self.require_review()
+        self.require_proof()
+
+
+def folder_name(n, title):
+    name = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-")
+    if not name:
+        raise Refused("bad_title", "the title needs some letters or digits")
+    return "%03d-%s" % (n, name)
+
+
+def product_dir(slug):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", slug):
+        raise Refused("bad_slug", "%r is not a valid slug: use a-z, 0-9 and -, at most 41 characters" % slug)
+    return inside(products() / slug)
+
+
+def existing_product(slug):
+    folder = product_dir(slug)
+    if not folder.is_dir():
+        raise Refused("no_product", "no product %s; run: mw init %s --name \"...\"" % (slug, slug))
+    return folder
+
+
+def cycle_folders(product):
+    """Every cycle folder in order. Two folders with one number are refused."""
+    cycles, found = inside(product / "cycles"), {}
+    for path in sorted(cycles.iterdir()) if cycles.is_dir() else []:
+        match = re.fullmatch(r"([0-9]{3,6})-.+", path.name)
+        if match and path.is_dir():
+            n = int(match.group(1))
+            if n in found:
+                raise Refused("duplicate_cycle", "%s and %s share a number" % (found[n].name, path.name))
+            found[n] = inside(path)
+    return found
+
+
+def load_cycle(slug, n):
+    folders = cycle_folders(existing_product(slug))
+    if not re.fullmatch(r"[0-9]{1,6}", n):
+        raise Refused("bad_cycle", "%r is not a cycle number" % n)
+    if int(n) not in folders:
+        raise Refused("no_cycle", "%s has no cycle %s" % (slug, n))
+    return Cycle.load(folders[int(n)])
+
+
+# ---- commands ----------------------------------------------------------------
+
+def cmd_init(a):
+    folder = product_dir(a.slug)
+    text(a.name, "--name")
+    if folder.exists():
+        raise Refused("product_exists", "%s already exists" % folder)
+    values = {"name": a.name, "slug": a.slug, "date": now().date().isoformat()}
+    with staging() as stage:
+        new = stage / a.slug
+        (new / "cycles").mkdir(parents=True)
+        (new / "research").mkdir()
+        for filename in ("brief.md", "proof.md", "learnings.md"):
+            write_text(new / filename, template(filename, **values))
+        os.rename(str(new), str(folder))
+    print("created %s\nnext: fill in brief.md and proof.md (skill: marketing-wing:product-brief)" % folder)
+
+
+def cmd_cycle(a):
+    product = existing_product(a.slug)
+    text(a.title, "the title")
+    folders = cycle_folders(product)
+    drafts = [c.label for c in map(Cycle.load, folders.values()) if c.status == "draft"]
+    if len(drafts) >= MAX_DRAFTS:
+        raise Refused("too_many_drafts", "%d cycles are not locked yet (%s); lock or abandon one first"
+                      % (len(drafts), ", ".join(drafts)))
+    n = max(folders, default=0) + 1
+    folder = product / "cycles" / folder_name(n, a.title)
+    event = {"type": "create", "format": FORMAT, "slug": a.slug, "n": n, "title": a.title, "at": now().isoformat(), "prev": ""}
+    event["hash"] = event_hash(event)
+    with staging() as stage:
+        new = stage / folder.relative_to(products())
+        (new / "assets").mkdir(parents=True)
+        (new / "notes").mkdir()
+        write_text(new / "bet.md", template("bet.md", title=a.title, number=str(n)))
+        Cycle(new, [event]).save()
+        folder.parent.mkdir(exist_ok=True)  # git does not keep an empty cycles/
+        os.rename(str(new), str(folder))
+    return Cycle.load(folder)
+
+
+def cmd_lock(a):
+    cycle = load_cycle(a.slug, a.n)
+    others = [c for c in map(Cycle.load, cycle_folders(cycle.product).values()) if c.n != cycle.n]
+    still_open = [c.label for c in others if c.status not in ENDED + ("draft",)]
+    source = read_text(cycle.folder / "bet.md")
+    bet = parse_bet(source) if cycle.status == "draft" else {}
+    cycle.add("lock", bet=bet, bet_sha256=sha(read(cycle.folder / "bet.md")))
+    if len(still_open) >= MAX_OPEN:
+        raise Refused("too_many_open", "%d cycles are open (%s); finish or abandon one first"
+                      % (len(still_open), ", ".join(still_open)))
+    if Decimal(bet["target"]) <= Decimal(bet["baseline"]):
+        print("warning: target %s is not above baseline %s, so doing nothing could win" % (bet["target"], bet["baseline"]))
+    cycle.save()
+    return cycle
+
+
+def cmd_packet(a):
+    cycle = load_cycle(a.slug, a.n)
+    if cycle.status == "draft":
+        raise Refused("not_locked", "lock the bet before asking for a review")
+    cycle.require_bet()
+    assets = hash_assets(cycle.folder / "assets")
+    if not assets:
+        raise Refused("no_assets", "assets/ is empty, so there is nothing to review")
+    table = ["| %s |" % " | ".join(PROOF_FIELDS), "|---" * len(PROOF_FIELDS) + "|"]
+    table += ["| %s |" % " | ".join(row) for row in proof_rows(cycle.product).values()]
+    bet = cycle.state["bet"]
+    print(printable(template(
+        "packet.md", label=cycle.label, title=cycle.title, made_by=bet["made_by"], where=cycle.where, mw=mw_command(),
+        bet="\n".join("- %s: %s" % (k, bet[k]) for k in BET_FIELDS), proof="\n".join(table),
+        assets="\n".join("- %s" % (cycle.folder / "assets" / name) for name in assets),
+        review_path=str(cycle.folder / "review.md"))))
+
+
+def mw_command():
+    home = os.environ.get("MW_HOME")
+    return ("MW_HOME=%s " % shlex.quote(home) if home else "") + shlex.quote(str(REPO / "bin" / "mw"))
+
+
+def cmd_review(a):
+    cycle = load_cycle(a.slug, a.n)
+    cycle.require_bet()
+    review, digest, proof = cycle.folder / "review.md", None, {}
+    if a.verdict == "pass" and cycle.status in STEPS["review"][0]:
+        written = read_text(review) if inside(review).exists() else ""
+        if not written.strip():
+            raise Refused("no_review", "a pass needs a written review in %s" % review)
+        said = re.findall(r"(?im)^[\s#>*_-]*verdict[*_ ]*:[*_ ]*(\S.*)$", written)
+        if said and not re.match(r"pass\b(?!\s*[,|/])", said[-1], re.I):
+            raise Refused("review_disagrees", "review.md says %r, not pass" % said[-1].strip())
+        refuse_open_markers(cycle.folder / "assets")
+        cited, rows = cited_proof(written), proof_rows(cycle.product)
+        digest, proof = sha(read(review)), {i: shippable(rows, i) for i in cited}
+    cycle.add("review", verdict=a.verdict, reviewer=a.reviewer, assets=hash_assets(cycle.folder / "assets"),
+              review_sha256=digest, proof=proof)
+    cycle.save()
+    return cycle
+
+
+def refuse_open_markers(assets):
+    """Writers mark a missing fact as [NEED ...]. Text that still has one is not finished."""
+    for name in hash_assets(assets):
+        try:
+            unfinished = "[need" in read(assets / name).decode("utf-8").lower()
+        except UnicodeDecodeError:
+            continue  # an image or video
+        if unfinished:
+            raise Refused("open_marker", "%s still contains a [NEED marker; find the proof or cut the claim" % name)
+
+
+def asset_screen(cycle, files):
+    """What the owner judges alone: the whole text and what changed. Nothing of the review."""
+    lines = ["You are being asked to approve %s for publication." % cycle.label,
+             "Lines starting with | come from files, and : continues a long line.",
+             "mw writes all other lines, and leaves nothing out.", ""] + quoted(cycle.title)
+    for i, (name, data) in enumerate(sorted(files.items()), 1):
+        written = as_text(data)
+        lines += ["", "FILE %d of %d" % (i, len(files))] + quoted("%s  (%d bytes)" % (name, len(data)))
+        if written is None:
+            lines += ["This is not text. Open it yourself:"] + quoted(str(cycle.folder / "assets" / name))
+            continue
+        lines += ["Its full text:"] + quoted(written)
+        hidden = sum(not c.isprintable() for line in written.splitlines() for c in line.replace("\t", ""))
+        if hidden:
+            lines.append("%d character%s cannot be shown and appear%s as ?" % (
+                (hidden,) + (("", "s") if hidden == 1 else ("s", ""))))
+    return lines + [""] + changes(cycle, files)
+
+
+def changes(cycle, files):
+    """The assets compared with the last different text the owner was shown."""
+    altered, current, same, approved = [], cycle.state["review"]["assets"], False, False
+    for event in reversed(cycle.events):
+        if event["type"] == "review" and inside(cycle.seen(event)).exists():
+            before = hash_assets(cycle.seen(event))
+            if before != event["assets"]:
+                altered = ["An earlier copy in seen/ was altered, so it is not compared. Run: mw check"]
+            elif before == current:
+                same = True
+            else:
+                break
+        approved = event["type"] == "approve"
+    else:
+        return ["CHANGES: none since the text you were last shown" if same else
+                "CHANGES: there is no earlier text to compare with" if altered else
+                "CHANGES: this is the first text you have been shown for this cycle"] + altered
+    lines = ["CHANGES since the text you %s, reviewed on %s" % ("approved" if approved else "were shown", day_of(event))]
+    lines += altered
+    for name in sorted(set(before) | set(current)):
+        if before.get(name) == current.get(name):
+            continue
+        lines += ["Added:" if name not in before else "Removed:" if name not in current else "Changed:"] + quoted(name)
+        old = as_text(read(cycle.seen(event) / name)) if name in before else ""
+        new = as_text(files[name]) if name in current else ""
+        if old is None or new is None:
+            lines.append("It is not text, so open it yourself.")
+        elif name in before:
+            diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), n=1, lineterm=""))[2:]
+            diff = ["..." if line.startswith("@@") else line for line in diff]
+            lines += ["(- is the old text, + is the new)"] + quoted("\n".join(diff)) if diff else [
+                "Only its line endings changed."]
+    return lines
+
+
+def with_unit(bet, k):
+    """A rate also as a percentage, so 1 cannot be read as one person."""
+    if bet["metric_type"] == "count":
+        return bet[k]
+    percent = "{:f}".format(Decimal(bet[k]) * 100)
+    return "%s (%s%%)" % (bet[k], percent.rstrip("0").rstrip(".") if "." in percent else percent)
+
+
+def review_screen(cycle):
+    """Everything else the decision rests on, with the code last."""
+    bet, review = cycle.state["bet"], cycle.state["review"]
+    written = read(cycle.folder / "review.md")
+    if sha(written) != review["review_sha256"]:
+        raise Refused("review_changed", "review.md changed while it was being read")
+    lines = ["", "CLAIMS and what each one rests on"]
+    for row in review["proof"].values():
+        lines += quoted("%s  %s\n    evidence: %s\n    source: %s\n    checked on: %s" % tuple(row[:5]))
+    if not review["proof"]:
+        lines.append("None: the reviewer found no factual claims.")
+    lines += ["", "THE BET"]
+    for k in ("hypothesis", "audience", "channel", "metric", "success_event", "eligible", "window", "source"):
+        lines += quoted("%s: %s" % (k, bet[k]))
+    lines += quoted("numbers: %s, %s, min_sample %s, measured on %s" % (
+        bet["metric_type"], ", ".join("%s %s" % (k, with_unit(bet, k)) for k in ("target", "floor", "baseline")),
+        bet["min_sample"], bet["measure_on"]))
+    lines += quoted("why that sample: %s" % bet["sample_why"]) + ["", "WHO"]
+    lines += quoted("written by: %s\nreviewed by: %s" % (bet["made_by"], review["reviewer"]))
+    lines += ["", "THE REVIEW, in full"] + quoted(written.decode("utf-8"))
+    return lines + ["", "Approving is recorded as your decision.", "revision code: %s" % cycle.revision()[:CODE]]
+
+
+def keep_seen(cycle, files):
+    """Keep the text the owner was just shown, to compare the next revision with."""
+    folder = cycle.seen(cycle.state["review"])
+    inside(folder.parent).mkdir(exist_ok=True)
+    if inside(folder).exists():
+        if hash_assets(folder) == cycle.state["review"]["assets"]:
+            return
+        shutil.rmtree(str(folder))
+    write_folder(folder, files)
+
+
+def cmd_approve(a):
+    """Holds no lock while the owner reads, so everything is checked again after they type."""
+    if not is_terminal():
+        raise Refused("not_a_terminal", "only the owner approves, by running this in their own terminal. "
+                                        "If you are an agent, stop and give the owner the command")
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # Ctrl-C must cancel even if the parent ignored it
+
+    def ready():
+        cycle = load_cycle(a.slug, a.n)
+        cycle.require_bet()
+        if cycle.status == "passed":
+            cycle.require_current()
+        else:
+            cycle.add("approve", revision=None)  # refuses, with the reason for this status
+        return cycle
+
+    with exclusive():
+        cycle = ready()
+        shown, files = cycle.revision(), cycle.reviewed_files()
+        first, second = asset_screen(cycle, files), review_screen(cycle)
+    question = "Before you see the review: what is the weakest part of this text?\n> "
+    page(first + [""], question)
+    with exclusive():
+        keep_seen(cycle, files)
+    weakest = ask(question).strip()
+    try:
+        text(weakest, "your answer")
+    except Refused as e:
+        raise Refused(e.code, "%s, so nothing was approved" % e) from None
+    question = "Type the code to approve, or anything else to cancel: "
+    page(second, question)
+    if ask(question).strip().lower() != shown[:CODE]:
+        raise Refused("wrong_code", "that is not the revision code, so nothing was approved")
+    with exclusive():
+        cycle = ready()
+        if cycle.revision() != shown:
+            raise Refused("revision_changed", "it was reviewed again while you were reading; run approve again")
+        cycle.add("approve", revision=shown, user=getpass.getuser(), weakest=weakest)
+        cycle.save()
+    print("\n".join(wrapped(["your private note, kept only in this cycle's record:"] + quoted(weakest))))
+    return cycle
+
+
+def freeze(cycle):
+    """Copy the approved bytes to shipped/, or confirm the copy that is already there."""
+    target = cycle.folder / "shipped"
+    if inside(target).exists() or len(cycle.state["ships"]) > 1:
+        return cycle.require_frozen()
+    write_folder(target, cycle.reviewed_files())
+
+
+def cmd_ship(a):
+    cycle = load_cycle(a.slug, a.n)
+    cycle.require_bet()
+    if cycle.status in STEPS["ship"][0]:
+        cycle.require_current()
+    if a.url is not None and not re.fullmatch(r"https?://[^\s/]+\S*", a.url):
+        raise Refused("bad_url", "--url must be a full http(s) address; use --where for anything else")
+    cycle.add("ship", place=a.where if a.url is None else a.url, on=a.on or now().date().isoformat())
+    if cycle.state["ships"][-1]["on"] > cycle.state["bet"]["measure_on"]:
+        print("warning: shipped after measure_on %s, so the result will say little" % cycle.state["bet"]["measure_on"])
+    freeze(cycle)
+    cycle.save()
+    return cycle
+
+
+def cmd_observe(a):
+    cycle = load_cycle(a.slug, a.n)
+    cycle.require_bet()
+    cycle.add("observe", note=a.note)
+    cycle.save()
+    return cycle
+
+
+def cmd_result(a):
+    cycle = load_cycle(a.slug, a.n)
+    cycle.require_bet()
+    measure = {k: getattr(a, k) for k in ("value", "sample", "count", "eligible") if getattr(a, k) is not None}
+    computed = judge(cycle.state["bet"], measure) if cycle.status == "shipped" else None
+    cycle.add("result", measure=measure, live_matches=a.live_matches, on=a.on or now().date().isoformat(),
+              verdict=computed)
+    cycle.save()
+    print("verdict: %s" % summary(cycle.state))
+    return cycle
+
+
+def cmd_learn(a):
+    cycle = load_cycle(a.slug, a.n)
+    cycle.require_bet()
+    cycle.add("learn", lesson=a.lesson, next=a.next, obstacle=a.obstacle)
+    path, entry = cycle.product / "learnings.md", learning_line(cycle.state)
+    # This cycle is still open, so a line it already has was left by a run that stopped before save().
+    kept = "".join(line for line in read_text(path).splitlines(True)
+                   if not ((found := LEARNING.match(line)) and int(found.group(1)) == cycle.n))
+    write_text(path, kept + ("" if kept.endswith("\n") or not kept else "\n") + entry + "\n")
+    cycle.save()
+    return cycle
+
+
+def cmd_abandon(a):
+    cycle = load_cycle(a.slug, a.n)
+    cycle.add("abandon", why=a.why)
+    cycle.save()
+    return cycle
+
+
+def cmd_path(a):
+    print(existing_product(a.slug))
+
+
+def next_step(cycle):
+    """(what is wrong or None, what to do next)."""
+    mw, where = mw_command(), cycle.where
+    if cycle.status != "abandoned":
+        try:
+            cycle.require_bet()
+        except Refused as e:
+            can_abandon = cycle.status in STEPS["abandon"][0]
+            return str(e), "restore bet.md" + (", or: %s abandon %s --why \"...\"" % (mw, where) if can_abandon else "")
+    review = "get an independent review (%s packet %s), then: %s review %s --verdict pass|fix --reviewer \"...\"" % (
+        mw, where, mw, where)
+    if cycle.status in ("passed", "approved"):
+        try:
+            cycle.require_current()
+        except Refused as e:
+            return str(e), review
+    if cycle.status == "shipped":
+        bet = cycle.state["bet"]
+        return None, "on %s: %s result %s --%s N --%s N --live-matches yes|no" % (
+            (bet["measure_on"], mw, where) + MEASURES[bet["metric_type"]])
+    learn = "%s learn %s \"lesson\" --next \"action\"" % (mw, where)
+    if cycle.status == "measured" and cycle.state["result"]["verdict"] == "inconclusive":
+        learn += " --obstacle \"what got in the way, or: cause unknown\""
+    return None, {
+        "draft": "agree bet.md with the owner, then: %s lock %s" % (mw, where),
+        "making": "write assets/, " + review,
+        "passed": "the OWNER runs this in their own terminal, never an agent: %s approve %s" % (mw, where),
+        "approved": "the owner publishes it, then record each place: %s ship %s --url URL" % (mw, where),
+        "measured": learn,
+        "closed": "decide the next bet, or none",
+        "abandoned": "decide the next bet, or none",
+    }[cycle.status]
+
+
+def product_slugs(slug):
+    if slug is not None:
+        return [existing_product(slug).name]
+    return sorted(p.name for p in products().iterdir() if not p.name.startswith(".") and p.is_dir())
+
+
+def refuse(problems, message):
+    """Fail with message, unless the only problem is records that need another mw: then say which."""
+    needs = [m for code, m in problems if code == "format_unsupported"]
+    guidance = "; ".join(needs[:3]) + (" (and %d more, listed above)" % (len(needs) - 3) if len(needs) > 3 else "")
+    if len(needs) == len(problems):
+        raise Refused("format_unsupported", guidance)
+    raise Refused("check_failed", message + ("; also, " + guidance if needs else ""))
+
+
+def cmd_status(a):
+    today, rows, ended, broken = now().date(), [], [], []
+    slugs = product_slugs(a.slug)
+    for slug in slugs:
+        try:
+            folders = cycle_folders(existing_product(slug)).values()
+        except Refused as e:
+            rows.append((1, "", "BROKEN    %s: %s: %s" % (slug, e.code, e)))
+            broken.append((e.code, str(e)))
+            continue
+        counts = {}
+        for folder in folders:
+            try:
+                cycle = Cycle.load(folder)
+            except Refused as e:
+                head = "UNSUPPORTED" if e.code == "format_unsupported" else "BROKEN   "
+                rows.append((1, "", "%s %s %s: %s: %s" % (head, slug, folder.name[:3], e.code, e)))
+                broken.append((e.code, str(e)))
+                continue
+            name = "%s  %s" % (cycle.label, cycle.title)
+            if cycle.status in ENDED:
+                kind = cycle.status
+                if kind == "closed":
+                    kind = cycle.state["result"]["verdict"]
+                else:
+                    bet = cycle.state.get("bet")
+                    ended.append("abandoned %s %s: %s. Why: %s" % (
+                        "after shipping " if "ships" in cycle.state else "before shipping", name,
+                        "%s, target %s, due %s" % (bet["metric"], bet["target"], bet["measure_on"]) if bet
+                        else "never locked", cycle.state["abandoned"]["why"]))
+                counts[kind] = counts.get(kind, 0) + 1
+                continue
+            problem, step = next_step(cycle)
+            due = cycle.state.get("bet", {}).get("measure_on", "")
+            late = (today - iso_date(due, "measure_on")).days if cycle.status == "shipped" else -1
+            if late > 0:
+                head, order = "OVERDUE   %s: measurement was due %s (%d days late)" % (name, due, late), 0
+            elif late == 0:
+                head, order = "DUE       %s: measure today" % name, 2
+            else:
+                head, order = "%-9s %s" % (cycle.status, name), 3 if cycle.status != "shipped" else 4
+            if problem:
+                head += "\n          problem: " + problem
+            rows.append((order, due if order in (0, 4) else "", head + "\n          next: " + step))
+        if counts:
+            ended.append("finished  %s: %s" % (slug, ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items()))))
+        elif not folders:
+            ended.append("empty     %s: no cycles yet; next: %s cycle %s \"<title>\"" % (slug, mw_command(), slug))
+    print("\n".join([r[2] for r in sorted(rows, key=lambda r: r[:2])] + ended)
+          or "no products yet; start with: mw init <slug> --name \"...\"")
+    if broken:
+        refuse(broken, "some state cannot be trusted; run: mw check")
+
+
+def cycle_problems(cycle):
+    """Files that no longer match the record of one cycle."""
+    state, tests = cycle.state, []
+    if cycle.status != "abandoned" or "ships" in state:  # files of a dropped draft may be reused
+        tests += [cycle.require_bet, cycle.require_seen]
+        if "ships" in state:
+            tests += [cycle.require_assets, cycle.require_review, cycle.require_frozen]
+        elif cycle.status in ("passed", "approved"):
+            tests += [cycle.require_assets, cycle.require_review, cycle.require_proof]
+    for test in tests:
+        try:
+            test()
+        except Refused as e:
+            yield e.code, str(e)
+    if "ships" not in state and (cycle.folder / "shipped").exists():
+        yield "shipped_unrecorded", "shipped/ exists but no ship is recorded; finish `mw ship`, or look for a cut log"
+
+
+def stale_proof(cycle, rows):
+    """Cited proof that no longer holds, for text that is already public."""
+    for proof_id in cycle.state["review"]["proof"] if "ships" in cycle.state else ():
+        try:
+            shippable(rows, proof_id)
+        except Refused as e:
+            yield "published text relies on %s, but %s; correct the live text" % (proof_id, e)
+
+
+def product_problems(slug):
+    """Yield (label, code, message) for everything wrong with one product. No code means a warning."""
+    try:
+        product = existing_product(slug)
+        folders = cycle_folders(product)
+    except Refused as e:
+        yield slug, e.code, str(e)
+        return
+    try:
+        rows = proof_rows(product)
+    except Refused as e:
+        rows = None
+        yield slug, e.code, str(e)
+    for n in range(1, max(folders, default=0)):
+        if n not in folders:
+            yield "%s %03d" % (slug, n), "cycle_missing", "a later cycle exists but this one is gone"
+    entries, all_loaded = {}, True
+    for n, folder in sorted(folders.items()):
+        label = "%s %03d" % (slug, n)
+        try:
+            cycle = Cycle.load(folder)
+        except Refused as e:
+            all_loaded = False
+            yield label, e.code, str(e)
+            continue
+        for code, message in cycle_problems(cycle):
+            yield label, code, message
+        for message in stale_proof(cycle, rows) if rows is not None else ():
+            yield label, None, message
+        if cycle.status == "closed":
+            entries[learning_line(cycle.state)] = label
+    for filename in ("brief.md", "learnings.md"):
+        try:
+            lines = read_text(product / filename).splitlines()
+        except Refused as e:
+            yield slug, e.code, str(e)
+            continue
+        if filename == "learnings.md":
+            for entry, label in entries.items():
+                if entry not in lines:
+                    yield label, "learning_changed", "its line in learnings.md was edited or removed"
+            for line in lines:
+                if all_loaded and LEARNING.match(line) and line not in entries:
+                    yield slug, "learning_without_cycle", "no closed cycle recorded this line: %s" % line[:120]
+
+
+def cmd_check(a):
+    slugs = product_slugs(a.slug)
+    problems = [p for slug in slugs for p in product_problems(slug)]
+    for label, code, message in problems:
+        print("problem: %s: %s: %s" % (label, code, message) if code else "warning: %s: %s" % (label, message))
+    problems = [p for p in problems if p[1]]
+    if problems:
+        refuse([p[1:] for p in problems], "%d problem(s) found" % len(problems))
+    print("ok: %d product(s) checked" % len(slugs))
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Refused("usage", "%s (see: %s --help)" % (message, self.prog))
+
+
+def parser():
+    p = Parser(prog="mw", description=__doc__, epilog=LIMITS, allow_abbrev=False,
+               formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command", parser_class=Parser)
+
+    def command(run, help_text, *positional):
+        c = sub.add_parser(run.__name__[4:], help=help_text, description=help_text, allow_abbrev=False)
+        c.set_defaults(run=run)
+        for name in positional:
+            c.add_argument(name)
+        return c
+
+    command(cmd_init, "create a product's files", "slug").add_argument("--name", required=True)
+    command(cmd_cycle, "start a cycle (at most %d unlocked)" % MAX_DRAFTS, "slug", "title")
+    command(cmd_lock, "lock bet.md; its numbers cannot change after this (at most %d open)" % MAX_OPEN, "slug", "n")
+    command(cmd_packet, "print the fixed brief for an independent reviewer", "slug", "n")
+    c = command(cmd_review, "record an independent reviewer's verdict on the current assets", "slug", "n")
+    c.add_argument("--verdict", required=True, choices=("pass", "fix"))
+    c.add_argument("--reviewer", required=True, help="who reviewed: tool, model and session; never who wrote the assets")
+    command(cmd_approve, "OWNER ONLY, in a real terminal: approve one exact revision by typing its code", "slug", "n")
+    c = command(cmd_ship, "record where the owner published the approved assets (mw publishes nothing)", "slug", "n")
+    place = c.add_mutually_exclusive_group(required=True)
+    place.add_argument("--url")
+    place.add_argument("--where")
+    c.add_argument("--on", metavar="DATE")
+    command(cmd_observe, "save an early look or a number that will expire; sets no verdict", "slug", "n", "note")
+    c = command(cmd_result, "record the measurement; the verdict is computed", "slug", "n")
+    c.add_argument("--value", help="count metrics: the number")
+    c.add_argument("--sample", help="count metrics: how many eligible people were observed")
+    c.add_argument("--count", help="rate metrics: how many succeeded")
+    c.add_argument("--eligible", help="rate metrics: out of how many")
+    c.add_argument("--live-matches", required=True, choices=("yes", "no"),
+                   help="was the published text compared with shipped/, and did it match?")
+    c.add_argument("--on", metavar="DATE")
+    c = command(cmd_learn, "record one lesson and the next action, and close the cycle", "slug", "n", "lesson")
+    c.add_argument("--next", required=True, metavar="ACTION")
+    c.add_argument("--obstacle", help="required when inconclusive: what got in the way, or \"cause unknown\"")
+    command(cmd_abandon, "end a cycle that has no result", "slug", "n").add_argument("--why", required=True)
+    command(cmd_status, "what needs doing, overdue measurements first").add_argument("slug", nargs="?")
+    command(cmd_check, "replay every record and compare it with the files").add_argument("slug", nargs="?")
+    command(cmd_path, "print a product's folder", "slug")
+    return p
+
+
+def main(argv=None):
+    try:
+        args = parser().parse_args(argv)
+        with contextlib.nullcontext() if args.run is cmd_approve else exclusive():
+            cycle = args.run(args)
+        if cycle:
+            print("%s is %s: %s\nnext: %s" % (cycle.label, cycle.status, cycle.folder, next_step(cycle)[1]))
+        return 0
+    except Refused as e:
+        code, message = e.code, str(e)
+    except OSError as e:
+        code, message = "io", "%s%s" % (e.strerror or e, ": %s" % e.filename if e.filename else "")
+    print("error: %s: %s" % (code, message), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
